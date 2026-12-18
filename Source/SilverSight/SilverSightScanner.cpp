@@ -10,13 +10,9 @@ ASilverSightScanner::ASilverSightScanner()
 void ASilverSightScanner::BeginPlay()
 {
     Super::BeginPlay();
-
     if (GEngine)
     {
-        GEngine->AddOnScreenDebugMessage(
-            -1, 6.0f, FColor::Cyan,
-            TEXT("[SilverSight Neural Core] Coklu LiDAR & Vision Lens Motoru Baslatildi!")
-        );
+        GEngine->AddOnScreenDebugMessage(-1, 6.0f, FColor::Cyan, TEXT("[SilverSight] Neural Constellation & LiDAR Aktif!"));
     }
 }
 
@@ -32,9 +28,23 @@ void ASilverSightScanner::CycleScanMode()
     CurrentMode = static_cast<EScanMode>(NextMode);
 }
 
+float ASilverSightScanner::ComputeNeuralConfidence(float DistanceMeters, bool bIsEvidence, float AngleCosine) const
+{
+    // Basit Agirlikli Yapay Zeka Skorlama (Logistic / Sigmoid benzeri aktivasyon)
+    float MaxRangeM = ScanRange / 100.0f;
+    float NormDist = 1.0f - FMath::Clamp(DistanceMeters / MaxRangeM, 0.0f, 1.0f);
+    float EvidenceBoost = bIsEvidence ? 1.8f : 0.0f;
+
+    // z = w1*mesafe + w2*aci + w3*kanit_etiketi + bias
+    float Z = (NormDist * 2.5f) + (AngleCosine * 0.8f) + EvidenceBoost - 1.2f;
+    float Sigmoid = 1.0f / (1.0f + FMath::Exp(-Z));
+    return FMath::Clamp(Sigmoid * 100.0f, 10.0f, 99.6f);
+}
+
 void ASilverSightScanner::ExecuteSpatialScan(float DeltaTime)
 {
     DetectedTargets.Empty();
+    TotalEvidenceFound = 0;
 
     CurrentAngle += ScanRotationSpeed * DeltaTime;
     if (CurrentAngle >= 360.0f) CurrentAngle -= 360.0f;
@@ -43,7 +53,6 @@ void ASilverSightScanner::ExecuteSpatialScan(float DeltaTime)
     FCollisionQueryParams QueryParams;
     QueryParams.AddIgnoredActor(this);
 
-    // Mod'a gore isin sayisi ve aci araligi belirle
     int32 RaysToFire = (CurrentMode == EScanMode::SpatialMapping) ? MultiRayCount : 1;
     float AngleStep = (RaysToFire > 1) ? (360.0f / RaysToFire) : 0.0f;
 
@@ -54,80 +63,67 @@ void ASilverSightScanner::ExecuteSpatialScan(float DeltaTime)
         FVector EndPoint = Origin + (Direction * ScanRange);
 
         FHitResult HitResult;
-        bool bHit = GetWorld()->LineTraceSingleByChannel(
-            HitResult,
-            Origin,
-            EndPoint,
-            ECC_Visibility,
-            QueryParams
-        );
+        bool bHit = GetWorld()->LineTraceSingleByChannel(HitResult, Origin, EndPoint, ECC_Visibility, QueryParams);
 
         if (bHit && HitResult.GetActor())
         {
-            AActor* HitActor = HitResult.GetActor();
+            UPrimitiveComponent* HitComp = HitResult.GetComponent();
+            bool bIsEvidence = HitComp && HitComp->ComponentHasTag(FName("Evidence"));
+            if (bIsEvidence) TotalEvidenceFound++;
+
             float DistanceM = HitResult.Distance / 100.0f;
-            float Confidence = CalculateAIConfidence(DistanceM, HitActor);
+            float Confidence = ComputeNeuralConfidence(DistanceM, bIsEvidence, 1.0f);
 
-            // Telemetri paketini kaydet
-            FDetectedEvidence Evidence;
-            Evidence.ActorName = HitActor->GetName();
-            Evidence.DistanceMeters = DistanceM;
-            Evidence.ConfidenceScore = Confidence;
-            Evidence.ImpactLocation = HitResult.ImpactPoint;
-            DetectedTargets.Add(Evidence);
+            FDetectedEvidence Ev;
+            Ev.ActorName = HitResult.GetActor()->GetName();
+            Ev.ComponentTag = HitComp ? HitComp->GetName() : TEXT("Unknown");
+            Ev.bIsEvidence = bIsEvidence;
+            Ev.DistanceMeters = DistanceM;
+            Ev.ConfidenceScore = Confidence;
+            Ev.ImpactLocation = HitResult.ImpactPoint;
+            DetectedTargets.Add(Ev);
 
-            // Gorsel LiDAR nokta bulutu ve yesil/sari kilitlenme cizgisi
-            FColor LineColor = (Confidence > 80.0f) ? FColor::Green : FColor::Yellow;
-            DrawDebugLine(GetWorld(), Origin, HitResult.ImpactPoint, LineColor, false, 0.06f, 0, 1.8f);
-            DrawDebugSphere(GetWorld(), HitResult.ImpactPoint, 16.0f, 10, LineColor, false, 0.12f, 0, 1.2f);
+            // Kanit bulunduysa PARLAK ALTIN, diger objeler YESIL/SARI
+            FColor LineColor = bIsEvidence ? FColor::Orange : (Confidence > 75.0f ? FColor::Green : FColor::Yellow);
+            float Thickness = bIsEvidence ? 3.2f : 1.5f;
+            DrawDebugLine(GetWorld(), Origin, HitResult.ImpactPoint, LineColor, false, 0.06f, 0, Thickness);
+            DrawDebugSphere(GetWorld(), HitResult.ImpactPoint, bIsEvidence ? 24.0f : 14.0f, 10, LineColor, false, 0.12f, 0, 1.5f);
         }
         else
         {
-            // Bos alana giden mavi tarama isini
             DrawDebugLine(GetWorld(), Origin, EndPoint, FColor::Cyan, false, 0.06f, 0, 0.8f);
         }
     }
 
-    // Ekranda canli ozet telemetri paneli goster
     if (GEngine)
     {
-        FString ModeText = (CurrentMode == EScanMode::SpatialMapping) ? TEXT("SPATIAL LIDAR") :
-                           (CurrentMode == EScanMode::FocusedLens)    ? TEXT("FOCUSED LENS") : TEXT("PASSIVE RADAR");
+        GEngine->AddOnScreenDebugMessage(10, 0.1f, FColor::Cyan, GetNeuralConstellationReport());
 
-        FString StatusMsg = FString::Printf(
-            TEXT("[SilverSight AI | %s] Aktif Hedef: %d | Menzil: %.0fm"),
-            *ModeText,
-            DetectedTargets.Num(),
-            ScanRange / 100.0f
-        );
-        GEngine->AddOnScreenDebugMessage(10, 0.1f, FColor::Cyan, StatusMsg);
-
-        // En yakin ilk 2 hedefi listele
-        for (int32 idx = 0; idx < FMath::Min(2, DetectedTargets.Num()); ++idx)
+        int32 Shown = 0;
+        for (const FDetectedEvidence& Ev : DetectedTargets)
         {
-            const FDetectedEvidence& Ev = DetectedTargets[idx];
-            FString TargetMsg = FString::Printf(
-                TEXT("  -> %s | %.2fm | Guven: %%%.1f"),
-                *Ev.ActorName,
-                Ev.DistanceMeters,
-                Ev.ConfidenceScore
-            );
-            GEngine->AddOnScreenDebugMessage(11 + idx, 0.1f, FColor::Green, TargetMsg);
+            if (Shown >= 3) break;
+            if (Ev.bIsEvidence || Shown < 2)
+            {
+                FColor MsgColor = Ev.bIsEvidence ? FColor::Orange : FColor::Green;
+                FString Prefix = Ev.bIsEvidence ? TEXT("[KANIT!]") : TEXT("[YUZEY]");
+                GEngine->AddOnScreenDebugMessage(
+                    11 + Shown, 0.1f, MsgColor,
+                    FString::Printf(TEXT("  %s %s | %.2fm | AI Guven: %%%.1f"), *Prefix, *Ev.ComponentTag, Ev.DistanceMeters, Ev.ConfidenceScore)
+                );
+                Shown++;
+            }
         }
     }
 }
 
-float ASilverSightScanner::CalculateAIConfidence(float DistanceMeters, AActor* TargetActor) const
+FString ASilverSightScanner::GetNeuralConstellationReport() const
 {
-    // Mesafeye dayali basit sinyal/guven skoru (0-100)
-    float MaxRangeM = ScanRange / 100.0f;
-    float DistanceFactor = FMath::Clamp(1.0f - (DistanceMeters / MaxRangeM), 0.15f, 1.0f);
-    float BaseScore = DistanceFactor * 98.5f;
+    FString ModeText = (CurrentMode == EScanMode::SpatialMapping) ? TEXT("SPATIAL LIDAR") :
+                       (CurrentMode == EScanMode::FocusedLens)    ? TEXT("FOCUSED LENS") : TEXT("PASSIVE RADAR");
 
-    // Eger hedef bir karakterse oncelikli tespit bonusu
-    if (TargetActor && TargetActor->GetName().Contains(TEXT("Character")))
-    {
-        BaseScore = FMath::Clamp(BaseScore + 5.0f, 0.0f, 99.8f);
-    }
-    return BaseScore;
+    return FString::Printf(
+        TEXT("[Neural Core | %s] Hedef: %d | Tespit Edilen Kanit: %d | Menzil: %.0fm"),
+        *ModeText, DetectedTargets.Num(), TotalEvidenceFound, ScanRange / 100.0f
+    );
 }
